@@ -63,6 +63,10 @@ Running it **edits the deck in place**:
 - Ungroups grouped items that contain text, so their boxes can be resized.
 - Sets all slide text (text boxes, placeholders, tables) to **36pt** and turns
   off "shrink text on overflow".
+- Removes the gaps between paragraphs in text boxes: blank lines go, and the
+  space above and below each paragraph is set to 0. Each paragraph and bullet
+  still starts on its own line.
+- Uses the whole slide, right up to the edges: no margin is kept.
 - Grows each text box into the free space to its right and below it.
 - Keeps each text box's text on one slide. When a box doesn't fit, the items
   after it move to a new slide titled "… (cont.)" to make room. If other text

@@ -7,6 +7,7 @@
  *   - Ungroups grouped items that contain text, so their boxes can be resized.
  *   - Sets all slide text (text boxes, placeholders, tables) to exactly
  *     FONT_SIZE points and turns off "shrink text on overflow".
+ *   - Removes blank lines and paragraph spacing inside text boxes.
  *   - Grows text boxes into the free space to their right and below them.
  *   - Keeps each text box's text together: when a box doesn't fit, other
  *     items move to a "(cont.)" slide to make room, or the box moves whole.
@@ -28,8 +29,8 @@
 
 /** Font size, in points, applied to all slide text. */
 const FONT_SIZE = 36;
-/** Space kept clear around the slide edge, in points. */
-const SLIDE_MARGIN_PT = 24;
+/** Space kept clear around the slide edge, in points (0 = use the full slide). */
+const SLIDE_MARGIN_PT = 0;
 /** Space kept between a grown or moved box and its neighbours, in points. */
 const GAP_PT = 8;
 /** Average character width as a fraction of the font size. */
@@ -219,6 +220,7 @@ function processGroupText_(group) {
       if (!isBlank_(text.asString())) {
         disableAutofit_(shape);
         text.getTextStyle().setFontSize(FONT_SIZE);
+        removeParagraphGaps_(text);
         found = true;
       }
     } else if (type === SlidesApp.PageElementType.GROUP) {
@@ -421,6 +423,7 @@ function processShape_(slide, el, elements, ctx, ignoreIds, extents) {
   }
   disableAutofit_(shape);
   text.getTextStyle().setFontSize(FONT_SIZE);
+  removeParagraphGaps_(text);
 
   if (el.getRotation() !== 0) {
     addIssue_(ctx, slide, 'A rotated text box was set to ' + FONT_SIZE +
@@ -565,6 +568,36 @@ function fillSlideWithShape_(slide, el, idx, elements, ctx, ignoreIds,
   addIssue_(ctx, slide, 'A text box is too long for one slide at ' +
     FONT_SIZE + 'pt, so its text continues on the next slide.');
   splitShape_(slide, el, idx, textWidth, room.maxHeight, ctx);
+}
+
+/**
+ * Removes the gaps between paragraphs in a text box: deletes blank lines
+ * and sets the space above and below every paragraph to 0. Each paragraph
+ * (and bullet) still starts on its own line.
+ * @param {SlidesApp.TextRange} text The whole text of a shape.
+ */
+function removeParagraphGaps_(text) {
+  // Doubled soft line breaks (Shift+Enter twice) leave an empty line.
+  try {
+    while (text.replaceAllText('\u000b\u000b', '\u000b') > 0) {
+      // Repeat until no runs of soft breaks remain.
+    }
+  } catch (e) {
+    // Leave soft breaks as they are rather than stop the whole run.
+  }
+
+  const paragraphs = text.getParagraphs().map(function (p) {
+    const range = p.getRange();
+    return {
+      start: range.getStartIndex(),
+      end: range.getEndIndex(),
+      blank: isBlank_(range.asString()),
+    };
+  });
+  blankParagraphDeletions_(paragraphs, text.asString().length)
+    .forEach(function (r) { text.clear(r[0], r[1]); });
+
+  text.getParagraphStyle().setSpaceAbove(0).setSpaceBelow(0);
 }
 
 /** True if a box of this usable width and height can hold a line of text. */
@@ -1199,6 +1232,42 @@ function wrapBreakOffset_(content, charsPerLine, maxLines) {
 function fitWithin_(width, height, areaWidth, areaHeight) {
   const scale = Math.min(areaWidth / width, areaHeight / height);
   return { width: width * scale, height: height * scale };
+}
+
+/**
+ * Character ranges to delete so a text has no blank paragraphs.
+ *
+ * Blank paragraphs before the last non-blank one are deleted whole. A text
+ * always ends with a newline that cannot be deleted, so trailing blank
+ * paragraphs are removed by deleting from the newline that ends the last
+ * non-blank paragraph up to (not including) that final newline.
+ *
+ * @param {Object[]} paragraphs Each {start, end, blank}; end is exclusive
+ *     and includes the paragraph's newline.
+ * @param {number} total Length of the whole text.
+ * @return {number[][]} [start, end) ranges, last first, so deleting them in
+ *     order keeps the earlier offsets valid.
+ */
+function blankParagraphDeletions_(paragraphs, total) {
+  let last = -1;
+  paragraphs.forEach(function (p, i) {
+    if (!p.blank) {
+      last = i;
+    }
+  });
+  if (last < 0) {
+    return [];
+  }
+  const ranges = [];
+  for (let i = 0; i < last; i++) {
+    if (paragraphs[i].blank) {
+      ranges.push([paragraphs[i].start, paragraphs[i].end]);
+    }
+  }
+  if (last < paragraphs.length - 1) {
+    ranges.push([paragraphs[last].end - 1, total - 1]);
+  }
+  return ranges.sort(function (a, b) { return b[0] - a[0]; });
 }
 
 /** True if two rectangles overlap (touching edges don't count). */

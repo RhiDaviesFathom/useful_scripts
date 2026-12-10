@@ -66,6 +66,42 @@ test('paragraphHeight_ includes the safety margin and paragraph spacing', () => 
   assert.ok(Math.abs(gs.paragraphHeight_('hi', 30, 36, 100, 4, 6) - expected) < 1e-9);
 });
 
+/** Paragraph spans for a text, as Slides reports them (each ends in \n). */
+function paragraphsOf(text) {
+  const spans = [];
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '\n') {
+      spans.push({ start, end: i + 1, blank: text.slice(start, i).trim() === '' });
+      start = i + 1;
+    }
+  }
+  return spans;
+}
+
+/** Applies the deletions the way removeParagraphGaps_ does. */
+function withoutGaps(text) {
+  const ranges = plain(gs.blankParagraphDeletions_(paragraphsOf(text), text.length));
+  return ranges.reduce((t, [a, b]) => t.slice(0, a) + t.slice(b), text);
+}
+
+test('blankParagraphDeletions_ removes blank lines between paragraphs', () => {
+  assert.equal(withoutGaps('a\n\nb\n'), 'a\nb\n');
+  assert.equal(withoutGaps('a\n  \n\nb\n\nc\n'), 'a\nb\nc\n');
+});
+
+test('blankParagraphDeletions_ removes leading and trailing blank lines', () => {
+  assert.equal(withoutGaps('\n\na\nb\n'), 'a\nb\n');
+  // The final newline can't be deleted, so the last kept paragraph's own
+  // newline goes instead.
+  assert.equal(withoutGaps('a\n\n\n'), 'a\n');
+});
+
+test('blankParagraphDeletions_ leaves text without gaps unchanged', () => {
+  assert.equal(withoutGaps('a\nb\n'), 'a\nb\n');
+  assert.deepEqual(plain(gs.blankParagraphDeletions_(paragraphsOf('\n\n'), 2)), []);
+});
+
 test('fitWithin_ keeps the aspect ratio', () => {
   assert.deepEqual(plain(gs.fitWithin_(100, 50, 400, 400)), { width: 400, height: 200 });
 });
