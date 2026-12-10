@@ -4,12 +4,15 @@
  * Adds an "Accessibility → Make large print (36pt)" menu to a Google Slides
  * deck. Running it edits the deck in place:
  *
- *   - Sets all slide text (text boxes, placeholders, tables, grouped boxes)
- *     to exactly FONT_SIZE points and turns off "shrink text on overflow".
+ *   - Ungroups grouped items that contain text, so their boxes can be resized.
+ *   - Sets all slide text (text boxes, placeholders, tables) to exactly
+ *     FONT_SIZE points and turns off "shrink text on overflow".
  *   - Grows text boxes into the free space to their right and below them.
  *   - Moves text that still does not fit onto "(cont.)" slides.
  *   - Gives each large picture or linked chart its own "(figure)" slide,
  *     scaled to fill it.
+ *   - Moves items down so enlarged text doesn't overlap what sits below it,
+ *     and moves items pushed off the bottom onto a "(cont.)" slide.
  *   - Ends with a summary listing slides to check by hand.
  *
  * Apps Script cannot measure rendered text, so whether text fits is
@@ -24,17 +27,19 @@
 const FONT_SIZE = 36;
 /** Space kept clear around the slide edge, in points. */
 const SLIDE_MARGIN_PT = 24;
-/** Space kept between a grown box and its neighbours, in points. */
+/** Space kept between a grown or moved box and its neighbours, in points. */
 const GAP_PT = 8;
 /** Average character width as a fraction of the font size. */
-const AVG_CHAR_WIDTH_EM = 0.55;
+const AVG_CHAR_WIDTH_EM = 0.6;
 /** Line height as a fraction of the font size, at 100% line spacing. */
 const LINE_HEIGHT_EM = 1.2;
+/** Extra height allowed on every text estimate, as a multiplier. */
+const TEXT_HEIGHT_SAFETY = 1.1;
 /** Assumed inner padding of a text box on each side, in points. */
 const BOX_INSET_PT = 7.2;
 /** Pictures smaller than this fraction of the slide are left in place. */
 const MIN_IMAGE_AREA_FRACTION = 0.05;
-/** Suffix added to the title of slides holding overflow text. */
+/** Suffix added to the title of slides holding overflow content. */
 const CONT_SUFFIX = ' (cont.)';
 /** Suffix added to the title of slides holding a moved picture or chart. */
 const FIGURE_SUFFIX = ' (figure)';
@@ -60,8 +65,9 @@ function makeLargePrint() {
   const ui = SlidesApp.getUi();
   const answer = ui.alert(
     'Make large print',
-    'This sets all text to ' + FONT_SIZE + 'pt, resizes text boxes and ' +
-      'pictures, and adds slides where content no longer fits.\n\n' +
+    'This sets all text to ' + FONT_SIZE + 'pt, resizes and moves text ' +
+      'boxes and pictures, ungroups grouped text, and adds slides where ' +
+      'content no longer fits.\n\n' +
       'It edits this presentation in place. To undo, use ' +
       'File → Version history.\n\nContinue?',
     ui.ButtonSet.YES_NO
@@ -116,17 +122,107 @@ function processPresentation_(presentation) {
 }
 
 /**
- * Moves pictures out, enlarges text, then fits any lone picture.
+ * Ungroups text, moves pictures out, enlarges text, removes overlaps, then
+ * fits any lone picture.
  * @param {SlidesApp.Slide} slide
  * @param {Object} ctx
  */
 function processSlide_(slide, ctx) {
+  ungroupText_(slide, ctx);
   const lonePicture = extractFigures_(slide, ctx);
   const ignoreIds = lonePicture ? [lonePicture.getObjectId()] : [];
-  processText_(slide, ctx, ignoreIds);
+
+  // Positions before any resizing, so items that were deliberately layered
+  // (e.g. a caption over a photo) are not pulled apart later.
+  const originals = {};
+  slide.getPageElements().forEach(function (el) {
+    originals[el.getObjectId()] = boxOf_(el);
+  });
+
+  // Where text is expected to end, by element id, when that is lower than
+  // the bottom of its box (text spills out of a box once autofit is off).
+  const extents = {};
+  processText_(slide, ctx, ignoreIds, extents);
+  tidyUp_(slide, ctx, ignoreIds, extents, originals);
   if (lonePicture) {
-    fitPictureBelowTitle_(slide, lonePicture, ctx);
+    fitPictureBelowTitle_(slide, lonePicture, ctx, extents);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Groups
+// ---------------------------------------------------------------------------
+
+/**
+ * Ungroups every group that contains text, including nested groups, so the
+ * boxes inside can be resized like any other box.
+ * @param {SlidesApp.Slide} slide
+ * @param {Object} ctx
+ */
+function ungroupText_(slide, ctx) {
+  const failed = {};
+  let ungroupedAny = false;
+  let again = true;
+  while (again) {
+    again = false;
+    slide.getPageElements().forEach(function (el) {
+      const id = el.getObjectId();
+      if (el.getPageElementType() !== SlidesApp.PageElementType.GROUP ||
+          failed[id] || !groupHasText_(el)) {
+        return;
+      }
+      try {
+        el.asGroup().ungroup();
+        ungroupedAny = true;
+        again = true;
+      } catch (e) {
+        failed[id] = true;
+      }
+    });
+  }
+  if (ungroupedAny) {
+    addIssue_(ctx, slide, 'Grouped items were ungrouped so their text ' +
+      'could be resized. Check the layout.');
+  }
+}
+
+/**
+ * @param {SlidesApp.PageElement} group
+ * @return {boolean} True if any shape in the group (at any depth) has text.
+ */
+function groupHasText_(group) {
+  return group.asGroup().getChildren().some(function (child) {
+    const type = child.getPageElementType();
+    if (type === SlidesApp.PageElementType.SHAPE) {
+      return !isBlank_(child.asShape().getText().asString());
+    }
+    return type === SlidesApp.PageElementType.GROUP && groupHasText_(child);
+  });
+}
+
+/**
+ * Fallback for groups that could not be ungrouped: sets the size of their
+ * text, recursively, without resizing boxes.
+ * @param {SlidesApp.PageElement} group
+ * @return {boolean} True if any text was found.
+ */
+function processGroupText_(group) {
+  let found = false;
+  group.asGroup().getChildren().forEach(function (child) {
+    const type = child.getPageElementType();
+    if (type === SlidesApp.PageElementType.SHAPE) {
+      const shape = child.asShape();
+      const text = shape.getText();
+      if (!isBlank_(text.asString())) {
+        disableAutofit_(shape);
+        text.getTextStyle().setFontSize(FONT_SIZE);
+        found = true;
+      }
+    } else if (type === SlidesApp.PageElementType.GROUP) {
+      found = processGroupText_(child) || found;
+    }
+  });
+  return found;
 }
 
 // ---------------------------------------------------------------------------
@@ -205,8 +301,9 @@ function extractFigures_(slide, ctx) {
  * @param {SlidesApp.Slide} slide
  * @param {SlidesApp.PageElement} picture
  * @param {Object} ctx
+ * @param {Object} extents
  */
-function fitPictureBelowTitle_(slide, picture, ctx) {
+function fitPictureBelowTitle_(slide, picture, ctx, extents) {
   const label = pictureLabel_(picture.getPageElementType());
   const elements = slide.getPageElements();
   const titleIndex = findTitleIndex_(elements);
@@ -214,7 +311,7 @@ function fitPictureBelowTitle_(slide, picture, ctx) {
   if (titleIndex >= 0) {
     const title = elements[titleIndex];
     if (!isBlank_(title.asShape().getText().asString())) {
-      top = Math.max(top, title.getTop() + title.getHeight() + GAP_PT);
+      top = Math.max(top, extentBoxOf_(title, extents).bottom + GAP_PT);
     }
   }
   const areaWidth = ctx.pageWidth - 2 * SLIDE_MARGIN_PT;
@@ -261,8 +358,9 @@ function flagGroupedPictures_(group, slide, ctx) {
  * @param {SlidesApp.Slide} slide
  * @param {Object} ctx
  * @param {string[]} ignoreIds Elements that should not block box growth.
+ * @param {Object} extents Filled with expected text bottoms by element id.
  */
-function processText_(slide, ctx, ignoreIds) {
+function processText_(slide, ctx, ignoreIds, extents) {
   const elements = slide.getPageElements();
   const order = elements
     .map(function (el, idx) { return { idx: idx, top: el.getTop() }; })
@@ -272,13 +370,15 @@ function processText_(slide, ctx, ignoreIds) {
     const el = elements[item.idx];
     const type = el.getPageElementType();
     if (type === SlidesApp.PageElementType.SHAPE) {
-      processShape_(slide, el, item.idx, elements, ctx, ignoreIds);
+      processShape_(slide, el, item.idx, elements, ctx, ignoreIds, extents);
     } else if (type === SlidesApp.PageElementType.TABLE) {
-      processTable_(slide, el, ctx);
+      processTable_(slide, el, ctx, extents);
     } else if (type === SlidesApp.PageElementType.GROUP) {
+      // Only groups that could not be ungrouped still hold text here.
       if (processGroupText_(el)) {
         addIssue_(ctx, slide, 'Text in a group set to ' + FONT_SIZE + 'pt ' +
-          'but not resized. Check it fits, or ungroup it and re-run.');
+          'but not resized because it could not be ungrouped. Check it ' +
+          'fits.');
       }
     } else if (type === SlidesApp.PageElementType.WORD_ART) {
       addIssue_(ctx, slide, 'WordArt is not changed. Check it is readable.');
@@ -294,8 +394,9 @@ function processText_(slide, ctx, ignoreIds) {
  * @param {SlidesApp.PageElement[]} elements All elements on the slide.
  * @param {Object} ctx
  * @param {string[]} ignoreIds
+ * @param {Object} extents
  */
-function processShape_(slide, el, idx, elements, ctx, ignoreIds) {
+function processShape_(slide, el, idx, elements, ctx, ignoreIds, extents) {
   const shape = el.asShape();
   const text = shape.getText();
   if (isBlank_(text.asString())) {
@@ -310,7 +411,7 @@ function processShape_(slide, el, idx, elements, ctx, ignoreIds) {
     return;
   }
 
-  const bounds = growBounds_(el, elements, ctx, ignoreIds);
+  const bounds = growBounds_(el, elements, ctx, ignoreIds, extents);
   const textWidth = bounds.maxWidth - 2 * BOX_INSET_PT;
   const lineHeight = FONT_SIZE * LINE_HEIGHT_EM;
   if (textWidth < FONT_SIZE * 2 ||
@@ -321,10 +422,7 @@ function processShape_(slide, el, idx, elements, ctx, ignoreIds) {
   }
   el.setWidth(bounds.maxWidth);
 
-  const paras = paragraphMetrics_(text, textWidth);
-  const needed = 2 * BOX_INSET_PT + sum_(paras.map(function (p) {
-    return p.height;
-  }));
+  const needed = textHeight_(text, textWidth);
   if (needed <= bounds.maxHeight) {
     el.setHeight(Math.min(Math.max(needed, el.getHeight()), bounds.maxHeight));
     return;
@@ -332,6 +430,9 @@ function processShape_(slide, el, idx, elements, ctx, ignoreIds) {
   el.setHeight(bounds.maxHeight);
 
   if (isTitleShape_(shape)) {
+    // Titles are not split; record where the text really ends so the items
+    // below are moved clear of it.
+    extents[el.getObjectId()] = el.getTop() + needed;
     addIssue_(ctx, slide, 'The title is probably too long to fit at ' +
       FONT_SIZE + 'pt. Shorten it.');
     return;
@@ -343,7 +444,7 @@ function processShape_(slide, el, idx, elements, ctx, ignoreIds) {
  * Moves paragraphs that do not fit into a copy of the slide placed after it.
  * @param {SlidesApp.Slide} slide
  * @param {SlidesApp.PageElement} el
- * @param {number} idx
+ * @param {number} idx Index of el in slide.getPageElements().
  * @param {number} textWidth
  * @param {number} boxHeight
  * @param {Object} ctx
@@ -358,7 +459,8 @@ function splitShape_(slide, el, idx, textWidth, boxHeight, ctx) {
   if (count === 0) {
     // The first paragraph alone is too long: break it at a word boundary.
     const first = paras[0];
-    const lineHeight = FONT_SIZE * LINE_HEIGHT_EM * first.lineSpacing / 100;
+    const lineHeight = FONT_SIZE * LINE_HEIGHT_EM * TEXT_HEIGHT_SAFETY *
+      first.lineSpacing / 100;
     const maxLines = Math.floor((available - first.spaceAbove) / lineHeight);
     const offset = maxLines > 0 ?
       wrapBreakOffset_(first.content, first.charsPerLine, maxLines) : -1;
@@ -411,12 +513,14 @@ function splitShape_(slide, el, idx, textWidth, boxHeight, ctx) {
 }
 
 /**
- * Sets table text size and flags tables likely to run off the slide.
+ * Sets table text size, records the table's likely height, and flags tables
+ * likely to run off the slide.
  * @param {SlidesApp.Slide} slide
  * @param {SlidesApp.PageElement} el
  * @param {Object} ctx
+ * @param {Object} extents
  */
-function processTable_(slide, el, ctx) {
+function processTable_(slide, el, ctx, extents) {
   const table = el.asTable();
   const columnWidths = [];
   for (let c = 0; c < table.getNumColumns(); c++) {
@@ -437,43 +541,18 @@ function processTable_(slide, el, ctx) {
       cellText.getTextStyle().setFontSize(FONT_SIZE);
       const span = cell.getColumnSpan();
       const width = sum_(columnWidths.slice(c, c + span)) - 2 * BOX_INSET_PT;
-      const height = 2 * BOX_INSET_PT + sum_(
-        paragraphMetrics_(cellText, width).map(function (p) {
-          return p.height;
-        })
-      );
-      rowHeight = Math.max(rowHeight, height);
+      rowHeight = Math.max(rowHeight, textHeight_(cellText, width));
     }
     estimatedHeight += rowHeight;
   }
-  if (el.getTop() + estimatedHeight > ctx.pageHeight - SLIDE_MARGIN_PT) {
+  const bottom = el.getTop() + estimatedHeight;
+  if (bottom > el.getTop() + el.getHeight()) {
+    extents[el.getObjectId()] = bottom;
+  }
+  if (bottom > ctx.pageHeight - SLIDE_MARGIN_PT) {
     addIssue_(ctx, slide, 'A table probably runs off the slide at ' +
       FONT_SIZE + 'pt. Split it across slides or simplify it by hand.');
   }
-}
-
-/**
- * Sets the size of all text inside a group, recursively. Boxes are not resized.
- * @param {SlidesApp.PageElement} group
- * @return {boolean} True if any text was found.
- */
-function processGroupText_(group) {
-  let found = false;
-  group.asGroup().getChildren().forEach(function (child) {
-    const type = child.getPageElementType();
-    if (type === SlidesApp.PageElementType.SHAPE) {
-      const shape = child.asShape();
-      const text = shape.getText();
-      if (!isBlank_(text.asString())) {
-        disableAutofit_(shape);
-        text.getTextStyle().setFontSize(FONT_SIZE);
-        found = true;
-      }
-    } else if (type === SlidesApp.PageElementType.GROUP) {
-      found = processGroupText_(child) || found;
-    }
-  });
-  return found;
 }
 
 /**
@@ -483,9 +562,10 @@ function processGroupText_(group) {
  * @param {SlidesApp.PageElement[]} elements
  * @param {Object} ctx
  * @param {string[]} ignoreIds
+ * @param {Object} extents
  * @return {{maxWidth: number, maxHeight: number}}
  */
-function growBounds_(el, elements, ctx, ignoreIds) {
+function growBounds_(el, elements, ctx, ignoreIds, extents) {
   const box = boxOf_(el);
   const id = el.getObjectId();
   const others = elements
@@ -493,7 +573,7 @@ function growBounds_(el, elements, ctx, ignoreIds) {
       const oid = o.getObjectId();
       return oid !== id && ignoreIds.indexOf(oid) < 0 && isObstacle_(o);
     })
-    .map(boxOf_);
+    .map(function (o) { return extentBoxOf_(o, extents); });
 
   let rightLimit = ctx.pageWidth - SLIDE_MARGIN_PT;
   others.forEach(function (o) {
@@ -524,6 +604,17 @@ function growBounds_(el, elements, ctx, ignoreIds) {
 }
 
 /**
+ * Estimated height of a whole text range, including the box's padding.
+ * @param {SlidesApp.TextRange} text
+ * @param {number} textWidth
+ * @return {number}
+ */
+function textHeight_(text, textWidth) {
+  return 2 * BOX_INSET_PT + sum_(paragraphMetrics_(text, textWidth)
+    .map(function (p) { return p.height; }));
+}
+
+/**
  * Measures each paragraph of a text range at FONT_SIZE.
  * @param {SlidesApp.TextRange} text
  * @param {number} textWidth Usable width in points.
@@ -549,6 +640,128 @@ function paragraphMetrics_(text, textWidth) {
         spaceAbove, spaceBelow),
     };
   });
+}
+
+// ---------------------------------------------------------------------------
+// Overlap tidy-up
+// ---------------------------------------------------------------------------
+
+/**
+ * Moves items down so none overlaps the one above it, then deals with items
+ * pushed off the bottom: text boxes are shortened and split, anything else
+ * (and everything below it in the same column) moves to a "(cont.)" slide.
+ * @param {SlidesApp.Slide} slide
+ * @param {Object} ctx
+ * @param {string[]} ignoreIds
+ * @param {Object} extents
+ * @param {Object} originals Element boxes before resizing, by id.
+ */
+function tidyUp_(slide, ctx, ignoreIds, extents, originals) {
+  const elements = slide.getPageElements();
+  const entries = [];
+  elements.forEach(function (el, idx) {
+    const id = el.getObjectId();
+    if (ignoreIds.indexOf(id) >= 0 || !isObstacle_(el) ||
+        el.getRotation() !== 0) {
+      return;
+    }
+    const box = extentBoxOf_(el, extents);
+    const orig = originals[id] || box;
+    const isShape = el.getPageElementType() === SlidesApp.PageElementType.SHAPE;
+    const isTitle = isShape && isTitleShape_(el.asShape());
+    entries.push({
+      el: el,
+      idx: idx,
+      item: {
+        left: box.left, top: box.top, right: box.right, bottom: box.bottom,
+        origLeft: orig.left, origTop: orig.top,
+        origRight: orig.right, origBottom: orig.bottom,
+        isTitle: isTitle,
+        splittable: isShape && !isTitle,
+        minHeight: FONT_SIZE * LINE_HEIGHT_EM * TEXT_HEIGHT_SAFETY +
+          2 * BOX_INSET_PT,
+      },
+    });
+  });
+  if (entries.length < 2) {
+    return;
+  }
+
+  const results = layoutStack_(entries.map(function (e) { return e.item; }),
+    ctx.pageHeight - SLIDE_MARGIN_PT, GAP_PT);
+  const moved = [];
+  const toSplit = [];
+  let movedDown = false;
+  results.forEach(function (r, k) {
+    const e = entries[k];
+    if (r.move) {
+      moved.push(e);
+      return;
+    }
+    if (!r.pushed) {
+      return;
+    }
+    e.el.setTop(r.top);
+    movedDown = true;
+    if (r.shrinkTo !== undefined) {
+      e.el.setHeight(r.shrinkTo);
+      toSplit.push({ entry: e, height: r.shrinkTo });
+    }
+    if (r.offSlide) {
+      addIssue_(ctx, slide, 'An item was moved down to clear the text ' +
+        'above it and may now run off the slide. Check it.');
+    }
+  });
+
+  // Each new slide is inserted straight after this one, so make the slide
+  // for moved items first; split text then lands between the two.
+  if (moved.length > 0) {
+    moveToContinuation_(slide, elements, moved, extents, ctx);
+  }
+  toSplit.forEach(function (s) {
+    splitShape_(slide, s.entry.el, s.entry.idx,
+      s.entry.el.getWidth() - 2 * BOX_INSET_PT, s.height, ctx);
+  });
+  moved.forEach(function (e) { e.el.remove(); });
+
+  if (movedDown || moved.length > 0) {
+    addIssue_(ctx, slide, 'Items were moved so enlarged text doesn\'t ' +
+      'overlap. Check the layout.');
+  }
+}
+
+/**
+ * Copies the slide, keeping only the title and the given items, and stacks
+ * those items below the title. The caller removes them from the original.
+ * @param {SlidesApp.Slide} slide
+ * @param {SlidesApp.PageElement[]} elements slide.getPageElements().
+ * @param {Object[]} moved Entries from tidyUp_.
+ * @param {Object} extents
+ * @param {Object} ctx
+ */
+function moveToContinuation_(slide, elements, moved, extents, ctx) {
+  const titleIndex = findTitleIndex_(elements);
+  let base = SLIDE_MARGIN_PT;
+  if (titleIndex >= 0) {
+    base = extentBoxOf_(elements[titleIndex], extents).bottom + GAP_PT;
+  }
+  const minTop = Math.min.apply(null, moved.map(function (e) {
+    return e.item.top;
+  }));
+
+  const copy = slide.duplicate();
+  ctx.continuationSlides++;
+  const copyElements = copy.getPageElements();
+  const targets = moved.map(function (e) {
+    return { el: copyElements[e.idx], top: e.item.top };
+  });
+  keepOnly_(copy, [titleIndex].concat(moved.map(function (e) {
+    return e.idx;
+  })));
+  targets.forEach(function (t) {
+    t.el.setTop(base + (t.top - minTop));
+  });
+  appendTitleSuffix_(copy, CONT_SUFFIX);
 }
 
 // ---------------------------------------------------------------------------
@@ -649,10 +862,7 @@ function isContent_(el) {
 
 /** True if the element should stop a neighbouring box from growing into it. */
 function isObstacle_(el) {
-  if (el.getPageElementType() === SlidesApp.PageElementType.SHAPE) {
-    return !isBlank_(el.asShape().getText().asString());
-  }
-  return el.getPageElementType() !== SlidesApp.PageElementType.LINE;
+  return isContent_(el);
 }
 
 /** Bounding box of an element in points. */
@@ -665,6 +875,16 @@ function boxOf_(el) {
     right: left + el.getWidth(),
     bottom: top + el.getHeight(),
   };
+}
+
+/** Bounding box extended down to where its text is expected to end. */
+function extentBoxOf_(el, extents) {
+  const box = boxOf_(el);
+  const extent = extents[el.getObjectId()];
+  if (extent !== undefined && extent > box.bottom) {
+    box.bottom = extent;
+  }
+  return box;
 }
 
 /** Records something for the user to check, against the slide's id. */
@@ -720,7 +940,7 @@ function formatSummary_(presentation, ctx) {
 }
 
 // ---------------------------------------------------------------------------
-// Pure helpers (no Apps Script services; safe to unit-test elsewhere)
+// Pure helpers (no Apps Script services; tested in Code.test.js)
 // ---------------------------------------------------------------------------
 
 /** True if the string has no visible characters. */
@@ -784,7 +1004,8 @@ function lineStarts_(content, charsPerLine) {
 }
 
 /**
- * Estimated rendered height of one paragraph, in points.
+ * Estimated rendered height of one paragraph, in points, including the
+ * TEXT_HEIGHT_SAFETY margin.
  * @param {string} content
  * @param {number} charsPerLine
  * @param {number} fontSize
@@ -796,8 +1017,8 @@ function lineStarts_(content, charsPerLine) {
 function paragraphHeight_(content, charsPerLine, fontSize, lineSpacingPct,
     spaceAbove, spaceBelow) {
   const lines = lineStarts_(content, charsPerLine).length;
-  return lines * fontSize * LINE_HEIGHT_EM * lineSpacingPct / 100 +
-    spaceAbove + spaceBelow;
+  return lines * fontSize * LINE_HEIGHT_EM * TEXT_HEIGHT_SAFETY *
+    lineSpacingPct / 100 + spaceAbove + spaceBelow;
 }
 
 /**
@@ -836,4 +1057,108 @@ function wrapBreakOffset_(content, charsPerLine, maxLines) {
 function fitWithin_(width, height, areaWidth, areaHeight) {
   const scale = Math.min(areaWidth / width, areaHeight / height);
   return { width: width * scale, height: height * scale };
+}
+
+/** True if two rectangles overlap (touching edges don't count). */
+function rectsOverlap_(a, b) {
+  return a.left < b.right && a.right > b.left &&
+    a.top < b.bottom && a.bottom > b.top;
+}
+
+/**
+ * Stacks items down the slide so none overlaps an item above it.
+ *
+ * Items are taken top to bottom. An item is moved below any earlier item
+ * that shares some of its width and that it now overlaps. Pairs that
+ * overlapped before resizing (orig* fields) were layered on purpose and are
+ * left alone. When an item is pushed past pageBottom:
+ *   - a splittable text box with room for a line is shortened (shrinkTo);
+ *   - otherwise, if something other than the title pushed it, it is marked
+ *     to move to a new slide (move), along with every later item below it
+ *     in the same column;
+ *   - otherwise it stays and is flagged (offSlide), so a slide holding just
+ *     a title and one tall item is never moved again and again.
+ *
+ * @param {Object[]} items Each has left, top, right, bottom (current, with
+ *     text extents), origLeft, origTop, origRight, origBottom, isTitle,
+ *     splittable and minHeight.
+ * @param {number} pageBottom Lowest allowed bottom edge.
+ * @param {number} gap Space to leave below the item above.
+ * @return {Object[]} Per item: top, height, pushed, move, offSlide and,
+ *     when shortened, shrinkTo.
+ */
+function layoutStack_(items, pageBottom, gap) {
+  const EPS = 0.5;
+  const order = items
+    .map(function (_, i) { return i; })
+    .sort(function (a, b) {
+      return items[a].top - items[b].top || items[a].left - items[b].left;
+    });
+  const results = items.map(function (it) {
+    return { top: it.top, height: it.bottom - it.top, pushed: false,
+      move: false, offSlide: false };
+  });
+  const original = function (it) {
+    return { left: it.origLeft, top: it.origTop,
+      right: it.origRight, bottom: it.origBottom };
+  };
+  const placed = [];
+  const moved = [];
+
+  order.forEach(function (i) {
+    const it = items[i];
+    const res = results[i];
+    const sameColumn = function (j) {
+      const other = items[j];
+      return other.left < it.right && other.right > it.left &&
+        !rectsOverlap_(original(other), original(it));
+    };
+
+    if (moved.some(function (j) {
+      return sameColumn(j) && items[j].top <= it.top;
+    }) && !it.isTitle) {
+      res.move = true;
+      res.pushed = true;
+      moved.push(i);
+      return;
+    }
+
+    let top = it.top;
+    let pushedByContent = false;
+    let changed = true;
+    while (changed) {
+      changed = false;
+      placed.forEach(function (j) {
+        if (!sameColumn(j)) {
+          return;
+        }
+        const otherTop = results[j].top;
+        const otherBottom = otherTop + results[j].height;
+        if (otherTop < top + res.height - EPS && otherBottom > top + EPS) {
+          top = otherBottom + gap;
+          changed = true;
+          if (!items[j].isTitle) {
+            pushedByContent = true;
+          }
+        }
+      });
+    }
+    res.top = top;
+    res.pushed = top > it.top + EPS;
+
+    if (res.pushed && top + res.height > pageBottom + EPS) {
+      if (it.splittable && pageBottom - top >= it.minHeight) {
+        res.shrinkTo = pageBottom - top;
+        res.height = res.shrinkTo;
+      } else if (pushedByContent && !it.isTitle) {
+        res.move = true;
+        moved.push(i);
+        return;
+      } else {
+        res.offSlide = true;
+      }
+    }
+    placed.push(i);
+  });
+  return results;
 }

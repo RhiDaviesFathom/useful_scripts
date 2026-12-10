@@ -60,12 +60,16 @@ Google, not with `uv`.
 
 Running it **edits the deck in place**:
 
-- Sets all slide text (text boxes, placeholders, tables, grouped boxes) to
-  **36pt** and turns off "shrink text on overflow".
+- Ungroups grouped items that contain text, so their boxes can be resized.
+- Sets all slide text (text boxes, placeholders, tables) to **36pt** and turns
+  off "shrink text on overflow".
 - Grows each text box into the free space to its right and below it.
 - Moves text that still doesn't fit onto new slides titled "… (cont.)".
 - Gives each large picture or linked chart its own slide titled "… (figure)",
   scaled to fill it.
+- Moves items down so enlarged text doesn't overlap what's below it. Items
+  pushed off the bottom go onto a "… (cont.)" slide. Items layered on purpose,
+  such as a caption over a photo, are left as they are.
 - Shows a summary listing slides to check by hand.
 
 ### Install (once per deck)
@@ -93,11 +97,12 @@ run again: finished slides don't change.
 - **Small pictures.** Pictures smaller than 5% of the slide are treated as icons
   or logos and left in place.
 - **Estimated fit.** Apps Script can't measure rendered text, so whether text
-  fits is estimated. If text clips, raise `AVG_CHAR_WIDTH_EM` at the top of
-  `Code.gs`.
-- **Items flagged, not changed.** Rotated boxes, grouped items, WordArt and
-  tables too tall for the slide are listed in the summary but not resized or
-  split.
+  fits is estimated, with a 10% safety margin. If text still clips or overlaps,
+  raise `AVG_CHAR_WIDTH_EM` or `TEXT_HEIGHT_SAFETY` at the top of `Code.gs`.
+- **Grouping is lost.** Groups that contain text are ungrouped. Groups holding
+  only pictures stay grouped and are flagged.
+- **Items flagged, not changed.** Rotated boxes, WordArt and tables too tall for
+  the slide are listed in the summary but not resized or split.
 - **Not changed.** Speaker notes, masters and layouts.
 - **Continuation slides.** They keep a copy of the original slide's speaker
   notes. Numbered lists may restart at 1.
@@ -112,6 +117,7 @@ run again: finished slides don't change.
 | Lint                 | `uv run ruff check .`                  |
 | Format               | `uv run ruff format .`                 |
 | Type-check           | `uv run ty check`                      |
+| Apps Script tests    | `node --test apps_script/large_print_slides/Code.test.js` |
 | All hooks            | `uv run pre-commit run --all-files`    |
 | Add a dependency     | `uv add <package>`                     |
 | Add a dev dependency | `uv add --dev <package>`               |
@@ -123,7 +129,7 @@ Commit `pyproject.toml` and `uv.lock` together. Pre-commit runs ruff, ty and
 
 CI (`.github/workflows/ci.yaml`) runs ruff and then installs dependencies from
 `uv.lock` (failing if the lockfile is out of date). Finally it runs ty and
-pytest. It needs no secrets.
+pytest, then the Apps Script tests with Node. It needs no secrets.
 
 Dependabot (`.github/dependabot.yml`) opens weekly PRs. Minor and patch updates
 are grouped into one PR for runtime dependencies, one for dev dependencies and
@@ -136,6 +142,7 @@ versions aren't covered here; update them with `uv run pre-commit autoupdate`.
 apps_script/large_print_slides/
   Code.gs           # Google Slides large-print script (Apps Script)
   appsscript.json   # its manifest (scopes)
+  Code.test.js      # Node tests for its layout and text-fit helpers
 src/geometry_logic/
   num_tiles.py      # CLI entry point: load the CSV, count unique tiles
   tiles.py          # point -> tile name
