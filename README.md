@@ -91,7 +91,16 @@ Running it **edits the deck in place**:
 ### Run
 
 Choose **Accessibility → Make large print (36pt)** and confirm. Google asks for
-permission the first time. To undo, use **File → Version history**. It is safe to
+permission the first time.
+
+To also remove the background colour from text boxes, choose **Accessibility →
+Make large print, no text box backgrounds** instead. This makes solid
+backgrounds on text boxes transparent. Text colours aren't changed. After
+removing each background, the script compares every text colour in the box with
+what's behind it: another shape, or the slide background. The summary lists any
+box whose contrast is below 4.5:1 (the WCAG AA level), or that sits over a
+picture or gradient it can't check. Shapes without text, table cells and borders
+are left as they are. To undo, use **File → Version history**. It is safe to
 run again: finished slides don't change.
 
 ### Limits

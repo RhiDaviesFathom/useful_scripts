@@ -19,6 +19,11 @@
  *     and moves items pushed off the bottom onto a "(cont.)" slide.
  *   - Ends with a summary listing slides to check by hand.
  *
+ * A second menu item, "Make large print, no text box backgrounds", also makes
+ * text box background colours transparent. Text colours are not changed;
+ * text that may now be hard to read (contrast below MIN_CONTRAST_RATIO) is
+ * listed in the summary.
+ *
  * Apps Script cannot measure rendered text, so whether text fits is
  * estimated from character counts. Tune the constants below if text clips
  * (raise AVG_CHAR_WIDTH_EM) or boxes are split too eagerly (lower it).
@@ -43,6 +48,11 @@ const TEXT_HEIGHT_SAFETY = 1.1;
 const BOX_INSET_PT = 7.2;
 /** Pictures smaller than this fraction of the slide are left in place. */
 const MIN_IMAGE_AREA_FRACTION = 0.05;
+/**
+ * Lowest text contrast accepted after removing a text box background
+ * (WCAG AA for normal text). Lower contrasts are flagged in the summary.
+ */
+const MIN_CONTRAST_RATIO = 4.5;
 /** Suffix added to the title of slides holding overflow content. */
 const CONT_SUFFIX = ' (cont.)';
 /** Suffix added to the title of slides holding a moved picture or chart. */
@@ -61,18 +71,36 @@ function onOpen() {
   SlidesApp.getUi()
     .createMenu('Accessibility')
     .addItem('Make large print (' + FONT_SIZE + 'pt)', 'makeLargePrint')
+    .addItem('Make large print, no text box backgrounds',
+      'makeLargePrintNoBackgrounds')
     .addToUi();
 }
 
-/** Asks for confirmation, converts the active deck, and shows a summary. */
+/** Menu item: large print, keeping text box backgrounds. */
 function makeLargePrint() {
+  runLargePrint_(false);
+}
+
+/** Menu item: large print, also removing text box background colours. */
+function makeLargePrintNoBackgrounds() {
+  runLargePrint_(true);
+}
+
+/**
+ * Asks for confirmation, converts the active deck, and shows a summary.
+ * @param {boolean} removeBackgrounds Also make text box backgrounds
+ *     transparent.
+ */
+function runLargePrint_(removeBackgrounds) {
   const ui = SlidesApp.getUi();
   const answer = ui.alert(
     'Make large print',
     'This sets all text to ' + FONT_SIZE + 'pt, resizes and moves text ' +
       'boxes and pictures, ungroups grouped text, and adds slides where ' +
-      'content no longer fits.\n\n' +
-      'It edits this presentation in place. To undo, use ' +
+      'content no longer fits.' +
+      (removeBackgrounds ?
+        ' It also removes the background colour from text boxes.' : '') +
+      '\n\nIt edits this presentation in place. To undo, use ' +
       'File → Version history.\n\nContinue?',
     ui.ButtonSet.YES_NO
   );
@@ -80,7 +108,8 @@ function makeLargePrint() {
     return;
   }
   const presentation = SlidesApp.getActivePresentation();
-  const ctx = processPresentation_(presentation);
+  const ctx = processPresentation_(presentation,
+    { removeBackgrounds: removeBackgrounds });
   const summary = formatSummary_(presentation, ctx);
   Logger.log(summary);
   ui.alert('Large print finished', summary, ui.ButtonSet.OK);
@@ -93,16 +122,19 @@ function makeLargePrint() {
 /**
  * Processes every slide, including slides added along the way.
  * @param {SlidesApp.Presentation} presentation
+ * @param {{removeBackgrounds: boolean}=} options
  * @return {Object} Run context with counts and issues.
  */
-function processPresentation_(presentation) {
+function processPresentation_(presentation, options) {
   const ctx = {
     pageWidth: presentation.getPageWidth(),
     pageHeight: presentation.getPageHeight(),
+    removeBackgrounds: Boolean(options && options.removeBackgrounds),
     issues: [],
     slidesProcessed: 0,
     continuationSlides: 0,
     figureSlides: 0,
+    backgroundsRemoved: 0,
     stoppedEarly: false,
   };
   const startedAt = Date.now();
@@ -208,9 +240,13 @@ function groupHasText_(group) {
  * Fallback for groups that could not be ungrouped: sets the size of their
  * text, recursively, without resizing boxes.
  * @param {SlidesApp.PageElement} group
+ * @param {SlidesApp.Slide} slide
+ * @param {Object} ctx
+ * @param {SlidesApp.PageElement[]} elements All elements on the slide.
+ * @param {number} zIndex Index of the top-level group in elements.
  * @return {boolean} True if any text was found.
  */
-function processGroupText_(group) {
+function processGroupText_(group, slide, ctx, elements, zIndex) {
   let found = false;
   group.asGroup().getChildren().forEach(function (child) {
     const type = child.getPageElementType();
@@ -221,10 +257,15 @@ function processGroupText_(group) {
         disableAutofit_(shape);
         text.getTextStyle().setFontSize(FONT_SIZE);
         removeParagraphGaps_(text);
+        if (ctx.removeBackgrounds) {
+          clearTextBoxFill_(shape, boxOf_(child), zIndex, elements, slide,
+            ctx);
+        }
         found = true;
       }
     } else if (type === SlidesApp.PageElementType.GROUP) {
-      found = processGroupText_(child) || found;
+      found = processGroupText_(child, slide, ctx, elements, zIndex) ||
+        found;
     }
   });
   return found;
@@ -387,7 +428,7 @@ function processText_(slide, ctx, ignoreIds, extents) {
       processTable_(slide, el, ctx, extents);
     } else if (type === SlidesApp.PageElementType.GROUP) {
       // Only groups that could not be ungrouped still hold text here.
-      if (processGroupText_(el)) {
+      if (processGroupText_(el, slide, ctx, elements, idx)) {
         addIssue_(ctx, slide, 'Text in a group set to ' + FONT_SIZE + 'pt ' +
           'but not resized because it could not be ungrouped. Check it ' +
           'fits.');
@@ -424,6 +465,10 @@ function processShape_(slide, el, elements, ctx, ignoreIds, extents) {
   disableAutofit_(shape);
   text.getTextStyle().setFontSize(FONT_SIZE);
   removeParagraphGaps_(text);
+  if (ctx.removeBackgrounds) {
+    clearTextBoxFill_(shape, boxOf_(el), elements.indexOf(el), elements,
+      slide, ctx);
+  }
 
   if (el.getRotation() !== 0) {
     addIssue_(ctx, slide, 'A rotated text box was set to ' + FONT_SIZE +
@@ -598,6 +643,177 @@ function removeParagraphGaps_(text) {
     .forEach(function (r) { text.clear(r[0], r[1]); });
 
   text.getParagraphStyle().setSpaceAbove(0).setSpaceBelow(0);
+}
+
+// ---------------------------------------------------------------------------
+// Text box backgrounds (optional)
+// ---------------------------------------------------------------------------
+
+/**
+ * Makes a text box's solid background transparent, then flags the slide if
+ * its text may now be hard to read against what shows through. Text
+ * colours are never changed.
+ * @param {SlidesApp.Shape} shape
+ * @param {{left: number, top: number, right: number, bottom: number}} box
+ *     The shape's position on the slide.
+ * @param {number} zIndex Index of the shape (or its group) in elements;
+ *     earlier elements are drawn behind it.
+ * @param {SlidesApp.PageElement[]} elements
+ * @param {SlidesApp.Slide} slide
+ * @param {Object} ctx
+ */
+function clearTextBoxFill_(shape, box, zIndex, elements, slide, ctx) {
+  let fill;
+  try {
+    fill = shape.getFill();
+    if (fill.getType() !== SlidesApp.FillType.SOLID) {
+      return;
+    }
+  } catch (e) {
+    return;
+  }
+  fill.setTransparent();
+  ctx.backgroundsRemoved++;
+
+  const behind = colourBehind_(box, zIndex, elements, slide);
+  if (behind === null) {
+    addIssue_(ctx, slide, 'A text box background was removed, but there is ' +
+      'a picture or gradient behind it. Check the text is readable.');
+    return;
+  }
+  const colours = textColours_(shape.getText(), slide);
+  if (colours.length === 0) {
+    addIssue_(ctx, slide, 'A text box background was removed, but its text ' +
+      'colour could not be read. Check the text is readable.');
+    return;
+  }
+  const worst = Math.min.apply(null, colours.map(function (c) {
+    return contrastRatio_(c, behind);
+  }));
+  if (worst < MIN_CONTRAST_RATIO) {
+    addIssue_(ctx, slide, 'Text may be hard to read now its background is ' +
+      'removed (contrast ' + worst.toFixed(1) + ':1, below ' +
+      MIN_CONTRAST_RATIO + ':1). Check the colours.');
+  }
+}
+
+/**
+ * The colour that shows through behind a box: the nearest element behind it
+ * that covers its centre, or else the slide background.
+ * @return {?string} Hex colour, or null if a picture, chart or gradient is
+ *     behind the box.
+ */
+function colourBehind_(box, zIndex, elements, slide) {
+  const cx = (box.left + box.right) / 2;
+  const cy = (box.top + box.bottom) / 2;
+  for (let i = zIndex - 1; i >= 0; i--) {
+    const other = elements[i];
+    const b = boxOf_(other);
+    if (cx < b.left || cx > b.right || cy < b.top || cy > b.bottom) {
+      continue;
+    }
+    const type = other.getPageElementType();
+    if (type === SlidesApp.PageElementType.SHAPE) {
+      try {
+        const fill = other.asShape().getFill();
+        if (fill.getType() === SlidesApp.FillType.SOLID) {
+          return resolveColourHex_(fill.getSolidFill().getColor(), slide);
+        }
+      } catch (e) {
+        // No readable fill: look further back.
+      }
+    } else if (type !== SlidesApp.PageElementType.LINE) {
+      return null;
+    }
+  }
+  return slideBackgroundHex_(slide);
+}
+
+/**
+ * The slide's background colour, falling back to its layout and master.
+ * @return {?string} Hex colour, or null for a picture or gradient.
+ */
+function slideBackgroundHex_(slide) {
+  const pages = [slide];
+  try {
+    const layout = slide.getLayout();
+    if (layout) {
+      pages.push(layout);
+      pages.push(layout.getMaster());
+    }
+  } catch (e) {
+    // No layout: use the slide alone.
+  }
+  for (let i = 0; i < pages.length; i++) {
+    const background = pages[i].getBackground();
+    const type = background.getType();
+    if (type === SlidesApp.PageBackgroundType.SOLID) {
+      return resolveColourHex_(background.getSolidFill().getColor(), slide);
+    }
+    if (type !== SlidesApp.PageBackgroundType.NONE) {
+      return null;
+    }
+  }
+  return '#ffffff'; // Slides' default background.
+}
+
+/**
+ * Distinct colours of the visible text in a range, as hex. Text with no
+ * colour of its own is taken to use the theme's main text colour (Dark 1).
+ * @param {SlidesApp.TextRange} text
+ * @param {SlidesApp.Slide} slide
+ * @return {string[]}
+ */
+function textColours_(text, slide) {
+  const seen = {};
+  text.getRuns().forEach(function (run) {
+    if (isBlank_(run.asString())) {
+      return;
+    }
+    let hex = null;
+    try {
+      const colour = run.getTextStyle().getForegroundColor();
+      hex = colour ? resolveColourHex_(colour, slide) :
+        themeColourHex_(SlidesApp.ThemeColorType.DARK1, slide);
+    } catch (e) {
+      hex = null;
+    }
+    if (hex) {
+      seen[hex.toLowerCase()] = true;
+    }
+  });
+  return Object.keys(seen);
+}
+
+/**
+ * Converts a Slides colour, including theme colours, to hex.
+ * @param {SlidesApp.Color} colour
+ * @param {SlidesApp.Slide} slide
+ * @return {?string}
+ */
+function resolveColourHex_(colour, slide) {
+  try {
+    const type = colour.getColorType();
+    if (type === SlidesApp.ColorType.RGB) {
+      return colour.asRgbColor().asHexString();
+    }
+    if (type === SlidesApp.ColorType.THEME) {
+      return themeColourHex_(colour.asThemeColor().getThemeColorType(), slide);
+    }
+  } catch (e) {
+    // Unreadable colour.
+  }
+  return null;
+}
+
+/** Hex value of a theme colour in the slide's colour scheme, or null. */
+function themeColourHex_(themeType, slide) {
+  try {
+    return slide.getColorScheme().getConcreteColor(themeType).asRgbColor()
+      .asHexString();
+  } catch (e) {
+    return null;
+  }
 }
 
 /** True if a box of this usable width and height can hold a line of text. */
@@ -1084,6 +1300,9 @@ function formatSummary_(presentation, ctx) {
     'Continuation slides added: ' + ctx.continuationSlides,
     'Figure slides added: ' + ctx.figureSlides,
   ];
+  if (ctx.removeBackgrounds) {
+    lines.push('Text box backgrounds removed: ' + ctx.backgroundsRemoved);
+  }
   if (ctx.stoppedEarly) {
     lines.push('', 'Stopped before the end to stay within Apps Script\'s ' +
       'time limit. Run it again to finish; finished slides won\'t change.');
@@ -1268,6 +1487,30 @@ function blankParagraphDeletions_(paragraphs, total) {
     ranges.push([paragraphs[last].end - 1, total - 1]);
   }
   return ranges.sort(function (a, b) { return b[0] - a[0]; });
+}
+
+/**
+ * WCAG relative luminance of a hex colour such as '#1a2b3c'.
+ * @param {string} hex
+ * @return {number} 0 (black) to 1 (white).
+ */
+function relativeLuminance_(hex) {
+  const value = hex.replace(/^#/, '');
+  const channels = [0, 2, 4].map(function (i) {
+    const c = parseInt(value.slice(i, i + 2), 16) / 255;
+    return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  });
+  return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+}
+
+/**
+ * WCAG contrast ratio between two hex colours.
+ * @return {number} 1 (no contrast) to 21 (black on white).
+ */
+function contrastRatio_(hexA, hexB) {
+  const a = relativeLuminance_(hexA);
+  const b = relativeLuminance_(hexB);
+  return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
 }
 
 /** True if two rectangles overlap (touching edges don't count). */

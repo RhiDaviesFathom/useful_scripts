@@ -102,6 +102,22 @@ test('blankParagraphDeletions_ leaves text without gaps unchanged', () => {
   assert.deepEqual(plain(gs.blankParagraphDeletions_(paragraphsOf('\n\n'), 2)), []);
 });
 
+test('contrastRatio_ matches the WCAG extremes', () => {
+  assert.ok(Math.abs(gs.contrastRatio_('#000000', '#ffffff') - 21) < 1e-9);
+  assert.equal(gs.contrastRatio_('#ffffff', '#000000'), gs.contrastRatio_('#000000', '#ffffff'));
+  assert.equal(gs.contrastRatio_('#3366CC', '#3366cc'), 1);
+});
+
+test('contrastRatio_ separates text that passes and fails the 4.5:1 cut-off', () => {
+  const minimum = vm.runInContext('MIN_CONTRAST_RATIO', gs);
+  // #767676 is the lightest grey that passes AA on white; #777777 just fails.
+  assert.ok(gs.contrastRatio_('#767676', '#ffffff') >= minimum);
+  assert.ok(gs.contrastRatio_('#777777', '#ffffff') < minimum);
+  // White text that sat on a dark box fails once the box shows a white slide.
+  assert.ok(gs.contrastRatio_('#ffffff', '#ffffff') < minimum);
+  assert.ok(gs.contrastRatio_('#ffffff', '#1f3864') >= minimum);
+});
+
 test('fitWithin_ keeps the aspect ratio', () => {
   assert.deepEqual(plain(gs.fitWithin_(100, 50, 400, 400)), { width: 400, height: 200 });
 });
