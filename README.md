@@ -63,8 +63,8 @@ Running it **edits the Doc in place**, on every document tab:
 - Sets page margins to 0.5 inch on all sides.
 - **Deletes all headers, footers and footnotes.** Removing a footnote also
   removes its number from the text.
-- Sets all text, including headings, lists and tables, to **36pt**. Heading
-  styles are kept, so screen readers still announce headings.
+- Sets all text, including headings, lists, tables and equations, to **36pt**.
+  Heading styles are kept, so screen readers still announce headings.
 - Removes the gaps between paragraphs: blank lines go, and the space before and
   after each paragraph is set to 0.
 - Scales images up to the page width, keeping their shape.
@@ -95,9 +95,10 @@ and footnotes back, use **File → Version history**.
 - **Images.** Text inside images can't be read or resized. Every enlarged image is
   listed for you to check. Images smaller than 5% of the page are treated as
   icons and left as they are.
-- **Items flagged, not changed.** Tables with more than 3 columns, drawings,
-  equations, and items Apps Script can't read (such as charts and smart chips)
-  are listed in the summary.
+- **Items flagged, not changed.** Tables with more than 3 columns, drawings, and
+  items Apps Script can't read (such as charts and smart chips) are listed in
+  the summary. An equation is listed only if part of it couldn't be set to
+  36pt.
 - **Not changed.** Background colours, highlighting, fonts, line spacing and
   alignment.
 - **Blank lines kept.** Docs won't let the last paragraph of the document or of

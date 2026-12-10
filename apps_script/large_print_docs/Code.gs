@@ -6,13 +6,13 @@
  *
  *   - Sets page margins to PAGE_MARGIN_PT on all sides.
  *   - Removes headers, footers and footnotes.
- *   - Sets all body text, including headings, lists and tables, to exactly
- *     FONT_SIZE points.
+ *   - Sets all body text, including headings, lists, tables and equations,
+ *     to exactly FONT_SIZE points.
  *   - Removes the gaps between paragraphs: space before and after is set to
  *     0 and blank lines are deleted.
  *   - Scales images up to the page width and lists them for checking, since
  *     text inside pictures can't be resized.
- *   - Lists tables with more than MAX_TABLE_COLUMNS columns, and drawings or
+ *   - Lists tables with more than MAX_TABLE_COLUMNS columns, drawings and
  *     other items the script can't change.
  *   - Ends with a summary listing what to check by hand.
  *
@@ -270,13 +270,48 @@ function flagTablesAndUnsupported_(body, ctx) {
       addIssue_(ctx, nearbyText_(element), 'Drawing not changed. Check ' +
         'any text in it is readable.');
     } else if (type === DocumentApp.ElementType.EQUATION) {
-      addIssue_(ctx, nearbyText_(element), 'Equation not resized. Check ' +
-        'it is readable.');
+      if (!setEquationFontSize_(element)) {
+        addIssue_(ctx, nearbyText_(element), 'Equation could not be fully ' +
+          'set to ' + FONT_SIZE + 'pt. Check it is readable.');
+      }
     } else if (type === DocumentApp.ElementType.UNSUPPORTED) {
       addIssue_(ctx, nearbyText_(element), 'An item the script can\'t read ' +
         '(such as a chart or smart chip) was left as is. Check it.');
     }
   });
+}
+
+/**
+ * Sets FONT_SIZE on an equation and every part of it: functions (such as
+ * fractions and roots), symbols and text. The body-wide text size doesn't
+ * reach inside equations, so each part is set directly.
+ * @param {DocumentApp.Element} element An EQUATION element or any part of one.
+ * @return {boolean} True if every part was set without an error.
+ */
+function setEquationFontSize_(element) {
+  const T = DocumentApp.ElementType;
+  const attributes = {};
+  attributes[DocumentApp.Attribute.FONT_SIZE] = FONT_SIZE;
+  let part;
+  switch (element.getType()) {
+    case T.EQUATION: part = element.asEquation(); break;
+    case T.EQUATION_FUNCTION: part = element.asEquationFunction(); break;
+    case T.EQUATION_SYMBOL: part = element.asEquationSymbol(); break;
+    case T.TEXT: part = element.asText(); break;
+    default: return true; // e.g. argument separators: nothing to size.
+  }
+  let ok = true;
+  try {
+    part.setAttributes(attributes);
+  } catch (e) {
+    ok = false;
+  }
+  if (typeof part.getNumChildren === 'function') {
+    for (let i = 0; i < part.getNumChildren(); i++) {
+      ok = setEquationFontSize_(part.getChild(i)) && ok;
+    }
+  }
+  return ok;
 }
 
 // ---------------------------------------------------------------------------
