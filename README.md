@@ -51,6 +51,59 @@ Exit codes:
 | 1    | Invalid CSV (missing columns, empty file) |
 | 2    | Usage error (e.g. file does not exist)    |
 
+## Large-print Google Slides
+
+[`apps_script/large_print_slides/Code.gs`](apps_script/large_print_slides/Code.gs)
+is a Google Apps Script that makes a Google Slides deck easier to read for people
+with visual impairments. It is separate from the Python CLI above and runs inside
+Google, not with `uv`.
+
+Running it **edits the deck in place**:
+
+- Sets all slide text (text boxes, placeholders, tables, grouped boxes) to
+  **36pt** and turns off "shrink text on overflow".
+- Grows each text box into the free space to its right and below it.
+- Moves text that still doesn't fit onto new slides titled "… (cont.)".
+- Gives each large picture or linked chart its own slide titled "… (figure)",
+  scaled to fill it.
+- Shows a summary listing slides to check by hand.
+
+### Install (once per deck)
+
+1. Open the deck and choose **Extensions → Apps Script**.
+2. Replace the contents of `Code.gs` with this repo's `Code.gs` and save.
+3. Optional, to limit the script to the open deck: in **Project Settings**, tick
+   "Show appsscript.json manifest file in editor", then replace `appsscript.json`
+   with this repo's copy.
+4. Reload the deck. An **Accessibility** menu appears.
+
+### Run
+
+Choose **Accessibility → Make large print (36pt)** and confirm. Google asks for
+permission the first time. To undo, use **File → Version history**. It is safe to
+run again: finished slides don't change.
+
+### Limits
+
+- **Text in pictures and charts.** The script can't read text inside pictures or
+  charts. It enlarges them as far as the slide allows and lists every one for you
+  to check. If a chart's labels are still small, remake it with bigger fonts.
+  Linked charts are treated like pictures, and their source spreadsheet isn't
+  touched.
+- **Small pictures.** Pictures smaller than 5% of the slide are treated as icons
+  or logos and left in place.
+- **Estimated fit.** Apps Script can't measure rendered text, so whether text
+  fits is estimated. If text clips, raise `AVG_CHAR_WIDTH_EM` at the top of
+  `Code.gs`.
+- **Items flagged, not changed.** Rotated boxes, grouped items, WordArt and
+  tables too tall for the slide are listed in the summary but not resized or
+  split.
+- **Not changed.** Speaker notes, masters and layouts.
+- **Continuation slides.** They keep a copy of the original slide's speaker
+  notes. Numbered lists may restart at 1.
+- **Run time.** Apps Script stops a run after 6 minutes. For very large decks the
+  script stops early and asks you to run it again.
+
 ## Development
 
 | Task                 | Command                                |
@@ -80,6 +133,9 @@ versions aren't covered here; update them with `uv run pre-commit autoupdate`.
 ## Project layout
 
 ```text
+apps_script/large_print_slides/
+  Code.gs           # Google Slides large-print script (Apps Script)
+  appsscript.json   # its manifest (scopes)
 src/geometry_logic/
   num_tiles.py      # CLI entry point: load the CSV, count unique tiles
   tiles.py          # point -> tile name
