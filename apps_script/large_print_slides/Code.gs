@@ -8,7 +8,10 @@
  *   - Sets all slide text (text boxes, placeholders, tables) to exactly
  *     FONT_SIZE points and turns off "shrink text on overflow".
  *   - Grows text boxes into the free space to their right and below them.
- *   - Moves text that still does not fit onto "(cont.)" slides.
+ *   - Keeps each text box's text together: when a box doesn't fit, other
+ *     items move to a "(cont.)" slide to make room, or the box moves whole.
+ *     A box's text is split across slides only if it is too long for a
+ *     slide on its own.
  *   - Gives each large picture or linked chart its own "(figure)" slide,
  *     scaled to fill it.
  *   - Moves items down so enlarged text doesn't overlap what sits below it,
@@ -366,11 +369,18 @@ function processText_(slide, ctx, ignoreIds, extents) {
     .map(function (el, idx) { return { idx: idx, top: el.getTop() }; })
     .sort(function (a, b) { return a.top - b.top; });
 
-  order.forEach(function (item) {
-    const el = elements[item.idx];
+  for (let k = 0; k < order.length; k++) {
+    const idx = order[k].idx;
+    const el = elements[idx];
     const type = el.getPageElementType();
     if (type === SlidesApp.PageElementType.SHAPE) {
-      processShape_(slide, el, item.idx, elements, ctx, ignoreIds, extents);
+      if (processShape_(slide, el, elements, ctx, ignoreIds, extents)) {
+        // Everything from here on is either moved to the next slide or
+        // handled by giveShapeRoom_.
+        giveShapeRoom_(slide, elements, order.slice(0, k), idx,
+          order.slice(k + 1), ctx, ignoreIds, extents);
+        return;
+      }
     } else if (type === SlidesApp.PageElementType.TABLE) {
       processTable_(slide, el, ctx, extents);
     } else if (type === SlidesApp.PageElementType.GROUP) {
@@ -383,24 +393,31 @@ function processText_(slide, ctx, ignoreIds, extents) {
     } else if (type === SlidesApp.PageElementType.WORD_ART) {
       addIssue_(ctx, slide, 'WordArt is not changed. Check it is readable.');
     }
-  });
+  }
 }
 
 /**
- * Sets a shape's text size, grows the box, and splits overflow onto new slides.
+ * Sets a shape's text size and grows the box to fit its text, keeping the
+ * text in one box.
+ *
+ * The box first grows into free space. If that is not enough it may grow
+ * down over the items below it; tidyUp_ then moves those items clear,
+ * onto the next slide if need be.
+ *
  * @param {SlidesApp.Slide} slide
  * @param {SlidesApp.PageElement} el
- * @param {number} idx Index of el in slide.getPageElements().
  * @param {SlidesApp.PageElement[]} elements All elements on the slide.
  * @param {Object} ctx
  * @param {string[]} ignoreIds
  * @param {Object} extents
+ * @return {boolean} True if the text cannot fit from where the box is, even
+ *     down to the bottom of the slide, so the box needs more room.
  */
-function processShape_(slide, el, idx, elements, ctx, ignoreIds, extents) {
+function processShape_(slide, el, elements, ctx, ignoreIds, extents) {
   const shape = el.asShape();
   const text = shape.getText();
   if (isBlank_(text.asString())) {
-    return;
+    return false;
   }
   disableAutofit_(shape);
   text.getTextStyle().setFontSize(FONT_SIZE);
@@ -408,36 +425,153 @@ function processShape_(slide, el, idx, elements, ctx, ignoreIds, extents) {
   if (el.getRotation() !== 0) {
     addIssue_(ctx, slide, 'A rotated text box was set to ' + FONT_SIZE +
       'pt but not resized. Check it fits.');
-    return;
+    return false;
   }
 
-  const bounds = growBounds_(el, elements, ctx, ignoreIds, extents);
+  const bounds = growBounds_(el, elements, ctx, ignoreIds, extents, false);
   const textWidth = bounds.maxWidth - 2 * BOX_INSET_PT;
-  const lineHeight = FONT_SIZE * LINE_HEIGHT_EM;
-  if (textWidth < FONT_SIZE * 2 ||
-      bounds.maxHeight < lineHeight + 2 * BOX_INSET_PT) {
+  if (!hasRoomForText_(textWidth, bounds.maxHeight)) {
     addIssue_(ctx, slide, 'A text box has no room to grow (it is at the ' +
       'slide edge or boxed in). Move it and re-run.');
-    return;
+    return false;
   }
   el.setWidth(bounds.maxWidth);
 
   const needed = textHeight_(text, textWidth);
   if (needed <= bounds.maxHeight) {
     el.setHeight(Math.min(Math.max(needed, el.getHeight()), bounds.maxHeight));
-    return;
+    return false;
   }
-  el.setHeight(bounds.maxHeight);
 
   if (isTitleShape_(shape)) {
-    // Titles are not split; record where the text really ends so the items
-    // below are moved clear of it.
+    // Titles are not split or moved; record where the text really ends so
+    // the items below are moved clear of it.
+    el.setHeight(bounds.maxHeight);
     extents[el.getObjectId()] = el.getTop() + needed;
     addIssue_(ctx, slide, 'The title is probably too long to fit at ' +
       FONT_SIZE + 'pt. Shorten it.');
+    return false;
+  }
+
+  // Grow down over whatever is below; tidyUp_ moves those items on.
+  const tall = growBounds_(el, elements, ctx, ignoreIds, extents, true);
+  const tallWidth = tall.maxWidth - 2 * BOX_INSET_PT;
+  if (hasRoomForText_(tallWidth, tall.maxHeight)) {
+    const tallNeeded = textHeight_(text, tallWidth);
+    if (tallNeeded <= tall.maxHeight) {
+      el.setWidth(tall.maxWidth);
+      el.setHeight(tallNeeded);
+      return false;
+    }
+  }
+  el.setHeight(bounds.maxHeight);
+  return true;
+}
+
+/**
+ * Makes room for a text box that cannot fit where it is, keeping its text
+ * together and the slide's reading order:
+ *   - If text comes before it on the slide, the box and everything after it
+ *     move to a new "(cont.)" slide, where it is the first item.
+ *   - Otherwise everything after it moves to the new slide, and the box
+ *     takes the whole area below the title. Only if it still doesn't fit is
+ *     its text split across slides.
+ * @param {SlidesApp.Slide} slide
+ * @param {SlidesApp.PageElement[]} elements slide.getPageElements().
+ * @param {Object[]} earlier Items above the box, as {idx, top}.
+ * @param {number} idx Index of the box in elements.
+ * @param {Object[]} later Items below the box, as {idx, top}.
+ * @param {Object} ctx
+ * @param {string[]} ignoreIds Moved items are added to this.
+ * @param {Object} extents
+ */
+function giveShapeRoom_(slide, elements, earlier, idx, later, ctx, ignoreIds,
+    extents) {
+  const movable = function (i) {
+    const o = elements[i];
+    return ignoreIds.indexOf(o.getObjectId()) < 0 && isContent_(o) &&
+      !(o.getPageElementType() === SlidesApp.PageElementType.SHAPE &&
+        isTitleShape_(o.asShape()));
+  };
+  // Pictures above the box (such as a logo) don't count as text before it.
+  const textBefore = earlier.some(function (o) {
+    return movable(o.idx) &&
+      !isPictureType_(elements[o.idx].getPageElementType());
+  });
+  const after = later
+    .map(function (o) { return o.idx; })
+    .filter(movable);
+  const moving = textBefore ? [idx].concat(after) : after;
+
+  // Make the slide for moved items before any split, so split text lands
+  // between this slide and the moved items, in reading order.
+  if (moving.length > 0) {
+    moveToContinuation_(slide, elements, moving.map(function (i) {
+      return { idx: i, item: { top: elements[i].getTop() } };
+    }), extents, ctx);
+    moving.forEach(function (i) {
+      ignoreIds.push(elements[i].getObjectId());
+    });
+    addIssue_(ctx, slide, textBefore ?
+      'A long text box and the items after it were moved to the next ' +
+        'slide so its text stays together.' :
+      'Items after a long text box were moved to the next slide to make ' +
+        'room for it.');
+  }
+  if (!textBefore) {
+    fillSlideWithShape_(slide, elements[idx], idx, elements, ctx, ignoreIds,
+      extents);
+  }
+  moving.forEach(function (i) { elements[i].remove(); });
+}
+
+/**
+ * Gives a text box all the room below the title. If its text still doesn't
+ * fit, the rest continues on the next slide.
+ * @param {SlidesApp.Slide} slide
+ * @param {SlidesApp.PageElement} el
+ * @param {number} idx Index of el in elements.
+ * @param {SlidesApp.PageElement[]} elements
+ * @param {Object} ctx
+ * @param {string[]} ignoreIds
+ * @param {Object} extents
+ */
+function fillSlideWithShape_(slide, el, idx, elements, ctx, ignoreIds,
+    extents) {
+  const titleIndex = findTitleIndex_(elements);
+  let top = SLIDE_MARGIN_PT;
+  if (titleIndex >= 0 && titleIndex !== idx) {
+    top = Math.max(top,
+      extentBoxOf_(elements[titleIndex], extents).bottom + GAP_PT);
+  }
+  el.setLeft(SLIDE_MARGIN_PT);
+  el.setTop(top);
+
+  const room = growBounds_(el, elements, ctx, ignoreIds, extents, false);
+  const textWidth = room.maxWidth - 2 * BOX_INSET_PT;
+  if (!hasRoomForText_(textWidth, room.maxHeight)) {
+    addIssue_(ctx, slide, 'A text box has no room below the title. ' +
+      'Shorten the title.');
     return;
   }
-  splitShape_(slide, el, idx, textWidth, bounds.maxHeight, ctx);
+  el.setWidth(room.maxWidth);
+  const text = el.asShape().getText();
+  const needed = textHeight_(text, textWidth);
+  if (needed <= room.maxHeight) {
+    el.setHeight(needed);
+    return;
+  }
+  el.setHeight(room.maxHeight);
+  addIssue_(ctx, slide, 'A text box is too long for one slide at ' +
+    FONT_SIZE + 'pt, so its text continues on the next slide.');
+  splitShape_(slide, el, idx, textWidth, room.maxHeight, ctx);
+}
+
+/** True if a box of this usable width and height can hold a line of text. */
+function hasRoomForText_(textWidth, height) {
+  return textWidth >= FONT_SIZE * 2 &&
+    height >= FONT_SIZE * LINE_HEIGHT_EM * TEXT_HEIGHT_SAFETY +
+      2 * BOX_INSET_PT;
 }
 
 /**
@@ -563,9 +697,12 @@ function processTable_(slide, el, ctx, extents) {
  * @param {Object} ctx
  * @param {string[]} ignoreIds
  * @param {Object} extents
+ * @param {boolean} ignoreBelow Grow down to the slide margin regardless of
+ *     items below (they are moved later), but stay clear of items to the
+ *     right anywhere down the slide.
  * @return {{maxWidth: number, maxHeight: number}}
  */
-function growBounds_(el, elements, ctx, ignoreIds, extents) {
+function growBounds_(el, elements, ctx, ignoreIds, extents, ignoreBelow) {
   const box = boxOf_(el);
   const id = el.getObjectId();
   const others = elements
@@ -575,21 +712,25 @@ function growBounds_(el, elements, ctx, ignoreIds, extents) {
     })
     .map(function (o) { return extentBoxOf_(o, extents); });
 
+  const pageBottom = ctx.pageHeight - SLIDE_MARGIN_PT;
+  const spanBottom = ignoreBelow ? pageBottom : box.bottom;
   let rightLimit = ctx.pageWidth - SLIDE_MARGIN_PT;
   others.forEach(function (o) {
-    const overlapsVertically = o.top < box.bottom && o.bottom > box.top;
+    const overlapsVertically = o.top < spanBottom && o.bottom > box.top;
     if (overlapsVertically && o.left >= box.right - 1) {
       rightLimit = Math.min(rightLimit, o.left - GAP_PT);
     }
   });
 
-  let bottomLimit = ctx.pageHeight - SLIDE_MARGIN_PT;
-  others.forEach(function (o) {
-    const overlapsHorizontally = o.left < rightLimit && o.right > box.left;
-    if (overlapsHorizontally && o.top >= box.bottom - 1) {
-      bottomLimit = Math.min(bottomLimit, o.top - GAP_PT);
-    }
-  });
+  let bottomLimit = pageBottom;
+  if (!ignoreBelow) {
+    others.forEach(function (o) {
+      const overlapsHorizontally = o.left < rightLimit && o.right > box.left;
+      if (overlapsHorizontally && o.top >= box.bottom - 1) {
+        bottomLimit = Math.min(bottomLimit, o.top - GAP_PT);
+      }
+    });
+  }
 
   // Never grow past the slide, but don't shrink a box that is already larger
   // than its free space unless it pokes off the slide.
@@ -647,9 +788,10 @@ function paragraphMetrics_(text, textWidth) {
 // ---------------------------------------------------------------------------
 
 /**
- * Moves items down so none overlaps the one above it, then deals with items
- * pushed off the bottom: text boxes are shortened and split, anything else
- * (and everything below it in the same column) moves to a "(cont.)" slide.
+ * Moves items down so none overlaps the one above it. Items pushed off the
+ * bottom (and everything below them in the same column) move whole to a
+ * "(cont.)" slide. A text box pushed off only by a long title is shortened
+ * and its text split instead, as a new slide would give it no more room.
  * @param {SlidesApp.Slide} slide
  * @param {Object} ctx
  * @param {string[]} ignoreIds
@@ -1072,10 +1214,12 @@ function rectsOverlap_(a, b) {
  * that shares some of its width and that it now overlaps. Pairs that
  * overlapped before resizing (orig* fields) were layered on purpose and are
  * left alone. When an item is pushed past pageBottom:
- *   - a splittable text box with room for a line is shortened (shrinkTo);
- *   - otherwise, if something other than the title pushed it, it is marked
- *     to move to a new slide (move), along with every later item below it
- *     in the same column;
+ *   - if something other than the title pushed it, it is marked to move,
+ *     whole, to a new slide (move), along with every later item below it in
+ *     the same column;
+ *   - otherwise (only the title is above it, so a new slide would give it no
+ *     more room) a splittable text box with room for a line is shortened
+ *     (shrinkTo) so its text can be split;
  *   - otherwise it stays and is flagged (offSlide), so a slide holding just
  *     a title and one tall item is never moved again and again.
  *
@@ -1147,13 +1291,13 @@ function layoutStack_(items, pageBottom, gap) {
     res.pushed = top > it.top + EPS;
 
     if (res.pushed && top + res.height > pageBottom + EPS) {
-      if (it.splittable && pageBottom - top >= it.minHeight) {
-        res.shrinkTo = pageBottom - top;
-        res.height = res.shrinkTo;
-      } else if (pushedByContent && !it.isTitle) {
+      if (pushedByContent && !it.isTitle) {
         res.move = true;
         moved.push(i);
         return;
+      } else if (it.splittable && pageBottom - top >= it.minHeight) {
+        res.shrinkTo = pageBottom - top;
+        res.height = res.shrinkTo;
       } else {
         res.offSlide = true;
       }

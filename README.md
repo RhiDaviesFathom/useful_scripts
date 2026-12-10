@@ -64,7 +64,10 @@ Running it **edits the deck in place**:
 - Sets all slide text (text boxes, placeholders, tables) to **36pt** and turns
   off "shrink text on overflow".
 - Grows each text box into the free space to its right and below it.
-- Moves text that still doesn't fit onto new slides titled "… (cont.)".
+- Keeps each text box's text on one slide. When a box doesn't fit, the items
+  after it move to a new slide titled "… (cont.)" to make room. If other text
+  comes before it, the box itself moves there whole. A box's text is split
+  across slides only if it is too long for a slide on its own.
 - Gives each large picture or linked chart its own slide titled "… (figure)",
   scaled to fill it.
 - Moves items down so enlarged text doesn't overlap what's below it. Items
@@ -104,8 +107,10 @@ run again: finished slides don't change.
 - **Items flagged, not changed.** Rotated boxes, WordArt and tables too tall for
   the slide are listed in the summary but not resized or split.
 - **Not changed.** Speaker notes, masters and layouts.
-- **Continuation slides.** They keep a copy of the original slide's speaker
-  notes. Numbered lists may restart at 1.
+- **Continuation slides.** Moving items to keep a box's text together can
+  leave a slide shorter than before and add more slides. Continuation slides
+  keep a copy of the original slide's speaker notes. Numbered lists that are
+  split may restart at 1.
 - **Run time.** Apps Script stops a run after 6 minutes. For very large decks the
   script stops early and asks you to run it again.
 

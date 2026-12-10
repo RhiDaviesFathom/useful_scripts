@@ -105,13 +105,24 @@ test('layoutStack_ pushes a chain of boxes down in order', () => {
   assert.equal(t.top, s.top + 40 + GAP);
 });
 
-test('layoutStack_ shortens a pushed text box that still has room for a line', () => {
+test('layoutStack_ moves a text box pushed off by other text whole, not split', () => {
+  // Keeps each text box's text on one slide when a new slide gives it room.
   const body = grown([24, 40, 400, 100], [24, 40, 400, 250]);
   const notes = item(24, 120, 400, 300, { splittable: true });
   const [, n] = plain(gs.layoutStack_([body, notes], PAGE_BOTTOM, GAP));
-  assert.equal(n.top, 250 + GAP);
-  assert.equal(n.shrinkTo, PAGE_BOTTOM - n.top);
-  assert.equal(n.move, false);
+  assert.equal(n.move, true);
+  assert.equal(n.shrinkTo, undefined);
+});
+
+test('layoutStack_ shortens a text box pushed off only by the title', () => {
+  // A new slide would have the same title above it, so splitting is the
+  // only way to fit its text.
+  const title = grown([24, 24, 696, 70], [24, 24, 696, 150], { isTitle: true });
+  const body = item(24, 80, 696, 370, { splittable: true });
+  const [, b] = plain(gs.layoutStack_([title, body], PAGE_BOTTOM, GAP));
+  assert.equal(b.move, false);
+  assert.equal(b.top, 150 + GAP);
+  assert.equal(b.shrinkTo, PAGE_BOTTOM - b.top);
 });
 
 test('layoutStack_ moves pushed-off items, and those below them, to a new slide', () => {
