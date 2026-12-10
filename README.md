@@ -51,6 +51,61 @@ Exit codes:
 | 1    | Invalid CSV (missing columns, empty file) |
 | 2    | Usage error (e.g. file does not exist)    |
 
+## Large-print Google Docs
+
+[`apps_script/large_print_docs/Code.gs`](apps_script/large_print_docs/Code.gs) is
+a Google Apps Script that makes a Google Doc easier to read for people with visual
+impairments. It is separate from the Python CLI above and runs inside Google, not
+with `uv`.
+
+Running it **edits the Doc in place**, on every document tab:
+
+- Sets page margins to 0.5 inch on all sides.
+- **Deletes all headers, footers and footnotes.** Removing a footnote also
+  removes its number from the text.
+- Sets all text, including headings, lists and tables, to **36pt**. Heading
+  styles are kept, so screen readers still announce headings.
+- Removes the gaps between paragraphs: blank lines go, and the space before and
+  after each paragraph is set to 0.
+- Scales images up to the page width, keeping their shape.
+- Shows a summary of what to check by hand. Each item is identified by the
+  nearest text, for example `Near "Quarterly results for…": Table has 5 columns…`.
+
+Text flows onto new pages by itself, so nothing needs to be resized to fit or
+split.
+
+### Install (once per Doc)
+
+1. Open the Doc and choose **Extensions → Apps Script**.
+2. Replace the contents of `Code.gs` with this repo's
+   `apps_script/large_print_docs/Code.gs` and save.
+3. Optional, to limit the script to the open Doc: in **Project Settings**, tick
+   "Show appsscript.json manifest file in editor", then replace `appsscript.json`
+   with this repo's copy.
+4. Reload the Doc. An **Accessibility** menu appears.
+
+### Run
+
+Choose **Accessibility → Make large print (36pt)** and confirm. Google asks for
+permission the first time. To undo, including getting deleted headers, footers
+and footnotes back, use **File → Version history**.
+
+### Limits
+
+- **Images.** Text inside images can't be read or resized. Every enlarged image is
+  listed for you to check. Images smaller than 5% of the page are treated as
+  icons and left as they are.
+- **Items flagged, not changed.** Tables with more than 3 columns, drawings,
+  equations, and items Apps Script can't read (such as charts and smart chips)
+  are listed in the summary.
+- **Not changed.** Background colours, highlighting, fonts, line spacing and
+  alignment.
+- **Blank lines kept.** Docs won't let the last paragraph of the document or of
+  a table cell be deleted, so a blank line there stays. Blank lines made with
+  Shift+Enter inside a paragraph also stay.
+- **Headers.** Only each tab's main header and footer are removed. If a Doc uses
+  a different first-page header, check it.
+
 ## Development
 
 | Task                 | Command                                |
@@ -59,6 +114,7 @@ Exit codes:
 | Lint                 | `uv run ruff check .`                  |
 | Format               | `uv run ruff format .`                 |
 | Type-check           | `uv run ty check`                      |
+| Apps Script tests    | `node --test apps_script/*/Code.test.js` |
 | All hooks            | `uv run pre-commit run --all-files`    |
 | Add a dependency     | `uv add <package>`                     |
 | Add a dev dependency | `uv add --dev <package>`               |
@@ -70,7 +126,7 @@ Commit `pyproject.toml` and `uv.lock` together. Pre-commit runs ruff, ty and
 
 CI (`.github/workflows/ci.yaml`) runs ruff and then installs dependencies from
 `uv.lock` (failing if the lockfile is out of date). Finally it runs ty and
-pytest. It needs no secrets.
+pytest, then the Apps Script tests with Node. It needs no secrets.
 
 Dependabot (`.github/dependabot.yml`) opens weekly PRs. Minor and patch updates
 are grouped into one PR for runtime dependencies, one for dev dependencies and
@@ -80,6 +136,10 @@ versions aren't covered here; update them with `uv run pre-commit autoupdate`.
 ## Project layout
 
 ```text
+apps_script/large_print_docs/
+  Code.gs           # Google Docs large-print script (Apps Script)
+  appsscript.json   # its manifest (scopes)
+  Code.test.js      # Node tests for its pure helpers
 src/geometry_logic/
   num_tiles.py      # CLI entry point: load the CSV, count unique tiles
   tiles.py          # point -> tile name
