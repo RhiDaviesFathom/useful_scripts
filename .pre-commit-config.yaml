@@ -43,3 +43,10 @@ repos:
         types: [python]
         pass_filenames: false
         stages: [pre-push]
+      - id: apps-script-tests
+        name: Apps Script tests
+        entry: bash -c 'node --test apps_script/*/Code.test.js'
+        language: system
+        files: ^apps_script/
+        pass_filenames: false
+        stages: [pre-push]
