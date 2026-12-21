@@ -38,3 +38,7 @@ jobs:
 
       - name: pytest
         run: uv run --no-sync pytest
+
+      # Node is preinstalled on GitHub's Ubuntu runners; the tests need no packages.
+      - name: Apps Script tests
+        run: node --test apps_script/large_print_slides/Code.test.js
